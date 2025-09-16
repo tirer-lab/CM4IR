@@ -17,27 +17,28 @@ def parse_args_and_config():
     parser = argparse.ArgumentParser(description=globals()["__doc__"])
 
     parser.add_argument(
-        "--config", type=str, default='lsun_bedroom_256.yml', help="Path to the config file"
-        # e.g.,  lsun_bedroom_256.yml, lsun_cat_256.yml
+        "--config", type=str, default='lsun_cat_256.yml', help="Path to the config file"
+        # e.g., lsun_bedroom_256.yml, lsun_cat_256.yml, imagenet_64_cc.yml
     )
     parser.add_argument(
-        "--model_ckpt", type=str, default='cd_bedroom256_lpips.pt', help="Name of the model checkpoint"
-    )
+        "--model_ckpt", type=str, default='cd_cat256_lpips.pt', help="Name of the model checkpoint"
+    )#cd_imagenet64_lpips, cd_cat256_lpips,cd_bedroom256_lpips
     parser.add_argument("--seed", type=int, default=1234, help="Set different seeds for diverse results")
     parser.add_argument(
         "--exp", type=str, default="exp", help="Path for saving running related data."
     )
     parser.add_argument(
-        "--deg", type=str, default='deblur_gauss', help="Degradation - sr_bicubic, deblur_gauss, inpainting"
+        "--deg", type=str, default='nonlinear_deblur', help="Depreciation - sr_bicubic, deblur_gauss," \
+        " inpainting, phase_retrieval, nonlinear_deblur"
     )
     parser.add_argument(
-        "--operator_imp", type=str, default="SVD", help="SVD | FFT"
-    )
+        "--operator_imp", type=str, default="FFT", help="SVD | FFT"
+    )#default="SVD"
     parser.add_argument(
         "--path_y",
         type=str,
         # required=True,
-        default='lsun_bedroom',  # e.g.,  lsun_bedroom, lsun_cat
+        default='lsun_cat',  # e.g.,  lsun_bedroom, lsun_cat, imagenet
         help="Path of the test dataset.",
     )
     parser.add_argument(
@@ -87,8 +88,8 @@ def parse_args_and_config():
         "--eta", type=float, default=0.1, help="Eta hyperparameter"
     )
     parser.add_argument(
-        "--zeta", type=float, default=0, help="Zeta hyperparameter"
-    )
+        "--zeta", type=float, default=1, help="Zeta hyperparameter"
+    )#default=0
     parser.add_argument(
         "--deltas", type=str, default="", help="A comma separated list of the delta hyperparameters"
     )
@@ -96,9 +97,19 @@ def parse_args_and_config():
         "--deltas_injection_type", type=int, default=0,
         help="Whether to inject deltas in the scaling calculation (1) or not (0)."
     )
-
+    parser.add_argument(
+        "--model_type", type=str, default='non_linear',
+        help="linear|non_linear."
+    )
+    parser.add_argument(
+        "--first_BP", type=float, default=0.5,
+        help="exist in guided_diffusion>diffusion/cm4ir_wrapper."
+    )
     args = parser.parse_args()
 
+    if (args.deg=='phase_retrieval' or args.deg=='nonlinear_deblur') & (args.model_type=='linear'):
+        raise ValueError(f"Incompatible degradation and model type: {args.deg}, {args.model_type}")
+    
     # parse config file
     with open(os.path.join("configs", args.config), "r") as f:
         config = yaml.safe_load(f)
@@ -150,7 +161,7 @@ def parse_args_and_config():
         logger.info("Argument %s: %r", arg, value)
 
     # add device
-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    device = torch.device("cuda:1") if torch.cuda.is_available() else torch.device("cpu")
     logging.info("Using device: {}".format(device))
     new_config.device = device
 
