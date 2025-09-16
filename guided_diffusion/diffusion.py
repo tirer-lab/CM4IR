@@ -8,13 +8,13 @@ import torch.utils.data as data
 import torchvision.utils as tvu
 import tqdm
 
+from contextlib import nullcontext
 from datasets import get_dataset, data_transform, inverse_data_transform
 from functions.cm4ir_scheme import cm4ir_restoration
 from functions.median_inpainting import median_inpainting
 from guided_diffusion.script_util import create_model
 
 loss_fn_vgg = lpips.LPIPS(net='vgg')
-
 
 def get_beta_schedule(beta_schedule, *, beta_start, beta_end, num_diffusion_timesteps):
     def sigmoid(x):
@@ -250,6 +250,13 @@ class Diffusion(object):
                                          self.device)
             else:
                 raise NotImplementedError()
+        elif deg == 'phase_retrieval':
+            from functions.fft_operators import Amplitude
+            A_funcs = Amplitude(config.data.channels, self.config.data.image_size,self.device)
+        elif deg == 'nonlinear_deblur':
+            from functions.fft_operators import NonlinearDeblur
+            A_funcs = NonlinearDeblur(pretrained_path="exp/logs/GOPRO_wVAE.pth",device=self.device)
+            
         else:
             raise ValueError("degradation type not supported")
 
@@ -264,18 +271,20 @@ class Diffusion(object):
         pbar = tqdm.tqdm(val_loader)
 
         img_ind = -1
+# The loop takes batches of original images, simulates degradations (noise, masking, or compressed sensing),
+#  performs pseudo-inverse reconstruction, refines them with a neural restoration model, evaluates 
+# reconstruction quality (PSNR, LPIPS), and optionally saves the results.
 
         for x_orig, classes in pbar:
 
             img_ind = img_ind + 1
 
             x_orig = x_orig.to(self.device)
-            x_orig = data_transform(self.config, x_orig)
-
-            y = A_funcs.A(x_orig)
-
-            y = y + args.sigma_y * torch.randn_like(y).cuda()  # added noise to measurement
-
+            x_orig = data_transform(self.config, x_orig)  
+            if args.model_type == 'non_linear':
+                x_orig = x_orig.requires_grad_(True) 
+            y = A_funcs.A(x_orig)  
+            y = y + args.sigma_y * torch.randn_like(y).cuda()  # added noise to measurement            
             b, hwc = y.size()
             if 'color' in deg:
                 hw = hwc / 1
@@ -288,12 +297,23 @@ class Diffusion(object):
                 h = w = int(hw ** 0.5)
                 y = y.reshape((b, 3, h, w))
 
-            y = y.reshape((b, hwc))
+            tvu.save_image(y, os.path.join(self.args.image_folder, f"{idx_so_far}_noisy.png"))
 
-            Apy = A_funcs.A_pinv_add_eta(y, sigma_y ** 2 * args.zeta).view(y.shape[0],
-                                                                           config.data.channels,
-                                                                           self.config.data.image_size,
-                                                                           self.config.data.image_size)
+            y = y.reshape((b, hwc))
+            if args.model_type == 'linear':
+                Apy = A_funcs.A_pinv_add_eta(y, sigma_y ** 2 * args.zeta).view(y.shape[0],
+                                                                               config.data.channels,
+                                                                               self.config.data.image_size,
+                                                                               self.config.data.image_size)
+            else:  # non linear
+                Apy = A_funcs.A_pinv_add_eta(x_orig, None, y).view(y.shape[0],
+                                                                               config.data.channels,
+                                                                               self.config.data.image_size,
+                                                                               self.config.data.image_size)
+
+                if args.deg=='phase_retrieval':
+                   x_orig= torch.abs(x_orig)
+                Apy=x_orig-args.first_BP*Apy
             if args.save_observed_img:
                 os.makedirs(os.path.join(self.args.image_folder, "Apy"), exist_ok=True)
                 for i in range(len(Apy)):
@@ -331,9 +351,12 @@ class Diffusion(object):
                         config.data.image_size,
                         config.data.image_size,
                     )
-                ).to(device=self.device)
-
-            with torch.no_grad():
+                    ).to(device=self.device)
+            if args.model_type=='linear':
+                cond=torch.no_grad()
+            else:#'non_linear'
+                cond=nullcontext()
+            with cond:
                 x = cm4ir_restoration(
                     x=x,
                     model=model,
@@ -348,12 +371,11 @@ class Diffusion(object):
                     iN=args.iN,
                     zeta=args.zeta,
                     classes=classes if self.config.model.class_cond else None,
-                    config=config
+                    config=config,
+                    model_type=args.model_type
                 )
-
             lpips_final = torch.squeeze(loss_fn_vgg(x[0], x_orig.to('cpu'))).detach().numpy()
             avg_lpips += lpips_final
-
             x = [inverse_data_transform(config, xi) for xi in x]
 
             for j in range(x[0].size(0)):
