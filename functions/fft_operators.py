@@ -2,6 +2,7 @@
 # Repository: https://github.com/tirer-lab/DDPG
 # If you use or modify this code, please provide appropriate credit.
 
+from scipy.fft import ifftshift
 import torch
 import numpy as np
 import torch.nn as nn
@@ -11,7 +12,13 @@ from scipy.interpolate import interp2d
 import torch.fft
 from functools import partial
 
+from typing import List, Optional
 
+import functools
+from collections import OrderedDict
+import os
+import torch.nn.init as init
+import functions.non_linear_deblur as NLD
 class A_functions_fft:
     """
     All input vectors are of shape (Batch, ...).
@@ -52,11 +59,65 @@ class A_functions_fft:
         """
         Multiplies the input vector by the inverse of AAt
         """
-        raise NotImplementedError()    
-    
+        raise NotImplementedError()  
 
-
-
+#non linear deblur
+class NonlinearDeblur:
+    def __init__(self, 
+                 pretrained_path: Optional[str] = None,
+                 device: str = 'cuda' if torch.cuda.is_available() else 'cpu', 
+                 kernel_size: int = 512, 
+                 kernel_scale: float = 1.2):
+        self.device = device
+        self.kernel_size = kernel_size
+        self.kernel_scale = kernel_scale
+        
+        # Initialize the blur model
+        opt={'pretrained': 'exp/logs/GOPRO_wVAE.pth', 'input_nc': 3, 'nf': 64, 'front_RBs': 10, 'back_RBs': 20, 'N_frames': 1, 'kernel_dim': 512, 'use_vae': True, 'KernelExtractor': {'norm': 'none', 'use_sharp': True, 'n_blocks': 4, 'padding_type': 'reflect', 'use_dropout': False}, 'Adapter': {'norm': 'none', 'use_dropout': False}}
+        self.blur_model = NLD.KernelWizard(opt).to(self.device)
+        self.blur_model.eval()
+        
+    def A(self, vec, **kwargs):
+        kernel =torch.randn(1, 512, 2, 2).to(self.device) * 1.2
+        vec = (vec + 1.0) / 2.0
+        blurred = self.blur_model.adaptKernel(vec, kernel=kernel)
+        blurred = (blurred * 2.0 - 1.0).clamp(-1, 1)
+        out = blurred.reshape(blurred.shape[0], -1).to(self.device)
+        return out
+    def A_pinv_add_eta(self, xt, x_0_hat, measurement):
+        if x_0_hat is None:
+            difference = measurement
+        else: 
+            x_0_hat_grad = x_0_hat.requires_grad_(True)
+            A_x_0_hat_grad = self.A(x_0_hat_grad.reshape(xt.size()))
+            difference = measurement- A_x_0_hat_grad
+        
+        norm = torch.linalg.norm(difference)  
+        norm_grad = torch.autograd.grad(outputs=norm, inputs=xt,
+                                      create_graph=False, retain_graph=False)[0]
+        return norm_grad
+#phase_retrieval
+class Amplitude(A_functions_fft):
+    def __init__(self, channels, img_dim, device):
+        self.device = device
+        self.channels = channels
+        self.img_dim = img_dim
+    def A(self, vec):
+        x_fft = torch.fft.fft2(vec)  # FFT applied to last 2 dimensions (H, W)
+        x_amp = torch.abs(x_fft)   # Compute amplitude (magnitude)
+        out = x_amp.to(self.device)
+        return out.reshape(vec.shape[0], -1)   
+    def A_pinv_add_eta(self,xt,x_0_hat, measurement):
+        if x_0_hat is None:
+            difference = measurement
+        else: 
+            x_0_hat_grad = x_0_hat.requires_grad_(True)
+            A_x_0_hat_grad = self.A(x_0_hat_grad)
+            difference =  measurement - A_x_0_hat_grad  #measurement - A_x_0_hat_grad 
+        norm = torch.linalg.norm(difference)  
+        norm_grad = torch.autograd.grad(outputs=norm, inputs=xt,
+                                          create_graph=False, retain_graph=False)[0]
+        return norm_grad
 
 #Deblurring
 class Deblurring_fft(A_functions_fft):
