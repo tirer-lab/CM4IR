@@ -1,6 +1,8 @@
 import numpy as np
 import torch
 from tqdm import tqdm
+from contextlib import nullcontext
+from torch import nn
 
 class_num = 951
 
@@ -37,7 +39,6 @@ def compute_alpha(beta, t):
     a = (1 - beta).cumprod(dim=0).index_select(0, t + 1).view(1)
     return a
 
-
 def cm4ir_restoration(
         x,
         model,
@@ -57,8 +58,13 @@ def cm4ir_restoration(
         mu_factor=1,
         sigma_t_min=0.002,
         sigma_t_max=80.0,
+        model_type='linear'
 ):
-    with torch.no_grad():
+    if model_type=='linear':
+        cond=torch.no_grad()
+    else:#'non_linear'
+        cond=nullcontext()
+    with cond:
         iter_ind = -1
         t = (torch.ones(1) * (iN + 1)).to(x.device)
         aN = compute_alpha(betas, t.long())
@@ -67,11 +73,12 @@ def cm4ir_restoration(
             alphas.append(get_next_alpha(alphas[-1], gamma).reshape(1))
 
         sigma_t = torch.sqrt(1 - alphas[0])
+        #line 1
         xt = x + torch.randn_like(x) * sigma_t
-
+        xt = xt + 0.1 * torch.randn_like(xt)
         alphas_next = alphas[1:] + [-1]
         bp_eta_reg = sigma_y ** 2 * zeta
-
+        #line 2
         for at, at_next in tqdm(zip(alphas, alphas_next)):
             iter_ind += 1
 
@@ -88,21 +95,33 @@ def cm4ir_restoration(
 
             c_skip, c_out, c_in = [append_dims(s, xt.ndim) for s in scaling_values]
             rescaled_sigma_t = 1000 * 0.25 * torch.log((1 + deltas[iter_ind]) * sigma_t + 1e-44)
-
+            # if model_type == 'linear':
             if classes is None:
                 et = model(c_in * xt, rescaled_sigma_t)
             else:
                 et = model(c_in * xt, rescaled_sigma_t, classes)
+            #line 3
             x0_t = c_out * et + c_skip * xt
+            # if model_type == 'linear':
             x0_t = torch.clamp(x0_t, -1.0, 1.0)
-
+            #line 5
             z_hat_minus = (x0_t - xt) / sigma_t
             if sigma_y != 0 and at_next == -1:  # last iteration of noisy case, skip guidance
                 break
-
-            BP_guidance = A_funcs.A_pinv_add_eta(
-                A_funcs.A(x0_t.reshape(x0_t.size(0), -1)) - y_0.reshape(y_0.size(0), -1), eta=bp_eta_reg).reshape(
-                *x.size())
+            #line 4
+            if model_type == 'linear':
+                BP_guidance = A_funcs.A_pinv_add_eta(
+                    A_funcs.A(x0_t.reshape(x0_t.size(0), -1)) - y_0.reshape(y_0.size(0), -1), bp_eta_reg).reshape(
+                    *x.size())
+            elif A_funcs.__class__.__name__ == "nonlinear_deblur":
+                BP_guidance = A_funcs.A_pinv_add_eta(xt,
+                    x0_t, y_0.reshape(x0_t.size())).reshape(
+                    *x.size())
+            else:  # non_linear
+                BP_guidance = A_funcs.A_pinv_add_eta(xt,
+                    x0_t.reshape(x0_t.size(0), -1), y_0.reshape(y_0.size(0), -1)).reshape(
+                    *x.size())
+            #line 7
             xt = x0_t - (mu * mu_factor ** iter_ind) * BP_guidance
 
             if at_next != -1:
@@ -111,8 +130,10 @@ def cm4ir_restoration(
 
                 c1 = next_sigma_t * eta
                 c2 = next_sigma_t * ((1 - eta ** 2) ** 0.5)
+                #line 6, line 7 continue
                 xt = xt + c1 * torch.randn_like(xt) + c2 * z_hat_minus
-
+                if model_type == 'non_linear':
+                    xt = xt.detach().requires_grad_(True)
         if sigma_y != 0:
             return [x0_t.to('cpu')]
         return [xt.to('cpu')]
